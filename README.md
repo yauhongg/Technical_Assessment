@@ -19,6 +19,29 @@ docker compose --profile test run --rm test
 
 Reset all data: `docker compose down -v`.
 
+## Demo script
+
+Files in [`demo/`](demo) are built from `data.csv`:
+
+| File | What it shows |
+|---|---|
+| `upload-a.csv` | Edits ids 1–4, leaves id 5 identical, adds new ids 501 and 502 |
+| `upload-b.csv` | Edits ids 3 and 4 **differently from A**, edits id 10, adds new ids 502 (different from A) and 503 |
+| `invalid-rows.csv` | One valid row plus one of each row error: bad id, bad postId, empty name, bad email, empty body, duplicate id |
+| `missing-columns.csv` | Whole file rejected: missing `email`, `body` columns |
+
+1. `docker compose down -v && docker compose up --build`, open <http://localhost:3000> in two windows (header shows *2 sessions online*).
+2. Window 1: upload `data.csv` → 500 new. Window 2's table fills in without a refresh.
+3. Upload `upload-a.csv` in window 1 and `upload-b.csv` in window 2 at the same time. Both windows show the conflict list live:
+   - ids 1, 2 (A only) and 10 (B only): single conflicts.
+   - ids 3 and 4: **two** conflicts each, one per file. Uploads are serialised, so neither overwrites the other.
+   - id 502: whichever upload committed first inserted it; the other one's version is a conflict.
+   - id 5: identical → counted as unchanged, no conflict.
+4. Resolve id 4 "Use incoming" (A) in window 1. Window 2 updates within a second: that card disappears and B's card for id 4 now diffs against A's data (version 2).
+5. Click the same card in both windows at once: one wins, the other gets "Already resolved by another user".
+6. Edit a row in window 2 while window 1 resolves a conflict on it: window 2 warns the record changed and its save is rejected (409).
+7. Upload `invalid-rows.csv` (1 imported, 6 rejected with line numbers) and `missing-columns.csv` (whole file rejected).
+
 ## Run it locally (without Docker)
 
 Requires Node 22 and a Postgres 16 database.
@@ -113,7 +136,8 @@ frontend/src/
   App.tsx          layout, live events, toasts
   Upload.tsx       upload + progress + summary
   Records.tsx      search, pagination, inline edit
-  Conflicts.tsx    real-time diff UI (+ Conflicts.test.tsx)
+  Conflicts.tsx    real-time diff UI
+  *.test.tsx       component tests (upload, records, conflicts)
   api.ts, useLive.ts
 Dockerfile          multi-stage: build frontend, build backend, slim runtime
 docker-compose.yml  db + app (+ "test" profile)

@@ -1,0 +1,8 @@
+"postId","id","name","email","body"
+"1","600","valid row","ok@example.com","fine"
+"1","abc","bad id","x@example.com","b"
+"0","601","bad postId","x@example.com","b"
+"1","602","","x@example.com","b"
+"1","603","bad email","not-an-email","b"
+"1","604","empty body","x@example.com",""
+"1","600","duplicate id in file","dup@example.com","b"
