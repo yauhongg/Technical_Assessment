@@ -1,39 +1,131 @@
-# Technical Assessment  
+# CSV Records — upload, search and resolve conflicts in real time
 
-Complete the assessment in 3 days or otherwise stipulated. Do read the following details carefully and thoroughly for the requirements. If you have any queries on the assessment you may ask your interviewer for the contact. If you need time extension do request from your interviewer.
+React + TypeScript frontend, Node.js + TypeScript (Express) backend, PostgreSQL, WebSockets.
+The original brief is in [ASSESSMENT.md](ASSESSMENT.md); the sample data is [data.csv](data.csv).
 
-## Problem Statement
+## Run it (Docker)
 
-Create a React/Svelte frontend in Typescript and NodeJS web backend in Typescript/Javascript with the following functionalities.  
+```bash
+docker compose up --build
+```
 
-1. Upload a CSV file with appropriate feedback to the user on the upload progress. Data needs to be stored in a database.
+Open <http://localhost:3000> in **two** browser windows. The header shows `● Live · 2 sessions online`.
 
-2. List the data uploaded with pagination.  
+Run the full test suite (unit + API/Postgres integration) inside Docker:
 
-3. Search data from the uploaded file. The web application should be responsive while listing of data and searching of data.  
+```bash
+docker compose --profile test run --rm test
+```
 
-4. Proper handling and checks for the data uploaded.
+Reset all data: `docker compose down -v`.
 
-5. Real-time collaboration. The application must support two browser sessions simultaneously editing/searching the same dataset. When one user uploads a new CSV that overlaps with existing records (matching by a unique identifier in the data), the application must:
-   - Detect duplicate/conflicting records
-   - Display a real-time diff UI (without page refresh) showing what changed between the old and new data
-   - [Optional] User can be allowed to choose to which version of the data to keep. Tha updates should also be reflected in real-time(within 3 seconds).
+## Run it locally (without Docker)
 
-## Submission Requirement
+Requires Node 22 and a Postgres 16 database.
 
-In your submission, must include the following:  
+```bash
+# backend (terminal 1)
+cd backend && npm install
+DATABASE_URL=postgres://user:pass@localhost:5432/app npm run dev
 
-1. Use this [csv file](data.csv) as the sample  
+# frontend (terminal 2) — Vite proxies /api and /ws to :3000
+cd frontend && npm install && npm run dev
+```
 
-2. Include unit tests with complete test cases including edge cases.  
+Tests:
 
-3. Provide a git repository for us to assess your submission.  
+```bash
+cd backend && TEST_DATABASE_URL=postgres://user:pass@localhost:5432/app_test npm test   # API tests are skipped without TEST_DATABASE_URL
+cd frontend && npm test
+```
 
-4. Provide a docker compose file to run the necessary components for your application.
+## Features
 
-5. Provide a readme in the git repository on how to setup and run the project.  
+| Requirement | How |
+|---|---|
+| Upload CSV with progress | `XMLHttpRequest` upload-progress bar, then a "validating and saving" phase, then a summary: new / unchanged / conflicts / invalid rows (with line numbers and reasons). |
+| Stored in a database | PostgreSQL. Tables `records`, `uploads`, `conflicts` (created on startup, see `backend/src/db.ts`). |
+| List with pagination | Server-side `LIMIT/OFFSET`, page size 10–100, first/prev/next/last. |
+| Search | Server-side, case-insensitive across name, email, body; a numeric query also matches `id` / `postId`. LIKE wildcards in the query are escaped. |
+| Responsive UI | Search is debounced (300 ms), in-flight requests are aborted when the query changes, previous results stay on screen (dimmed) while loading, layout works down to phone width. |
+| Data checks | See below. |
+| Real-time collaboration | One WebSocket per tab (`/ws`). The server broadcasts `upload`, `records-changed`, `conflicts-changed`, `presence`. Tabs refetch on each event — typically < 1 s, well within the 3 s requirement. Reconnects automatically and resyncs. |
+| Inline edit | Edit any row; protected by optimistic locking (see below). |
 
-# Other notes
+### Upload validation
 
-- You will be expected to run and demo your application running the docker compose file during the interview.
-- During the demo, two browser tabs/windows should be opened and you will be required to perform the conflicting uploads simultaneously. You must explain every design decision in their conflict resolution strategy.
+Whole file rejected (HTTP 400/413, nothing saved):
+- no file, non-`.csv` extension, empty file, larger than 10 MB
+- missing any of the columns `postId, id, name, email, body`, or duplicate column names
+- malformed CSV (e.g. unterminated quote), or header with no data rows
+
+Row rejected (reported back with its line number; the valid rows are still imported):
+- wrong number of columns
+- `id` / `postId` not a positive integer within Postgres `int` range
+- empty `name` / `body`, invalid `email`, over-long fields (name 500, body 10 000)
+- duplicate `id` within the same file (first occurrence wins)
+
+Handled transparently: UTF-8 BOM (present in `data.csv`), columns in any order, extra columns (ignored), quoted commas/quotes/newlines, surrounding whitespace, blank lines.
+
+## Conflict resolution — design decisions
+
+**Identity.** A record is identified by the CSV `id` column (unique in the sample, used as the primary key). `postId` is not unique, so it is just data.
+
+**Classification.** Every valid uploaded row is compared with the stored record of the same `id`:
+- not stored → **inserted**
+- stored and identical (all fields) → **unchanged** (re-uploading a file is a no-op, which makes uploads idempotent)
+- stored but different → **conflict**
+
+**Never overwrite silently.** A conflicting row is *not* applied. It is saved in `conflicts` as `pending` with the incoming data, and the stored record stays as it was until a person decides. Silently letting the last upload win would lose the other user's data without anyone noticing.
+
+**Real-time diff.** After the upload commits, the server broadcasts to every tab. Each tab fetches the pending conflicts and shows a side-by-side diff (*current stored* vs *incoming*) with the changed fields highlighted and the changed span marked within each value. No page refresh is needed.
+
+**The diff is always against the live record.** The "current" side is joined from `records` when the list is fetched, not copied at upload time. If someone edits the record or resolves another conflict meanwhile, every open diff updates to show what would really be overwritten.
+
+**Choosing a version.** "Keep current" or "Use incoming". The request carries the record `version` the user was looking at. In one transaction the server:
+1. locks the record row, then the conflict row (always in that order, the same order as the edit path, so the two can't deadlock)
+2. if the conflict is no longer `pending` → **409 "Already resolved by another user"** (first decision wins, the second user is told, not overwritten)
+3. if the record version changed since the user looked → **409 "Record changed since you viewed it"** (optimistic concurrency: you can't approve a diff that is no longer true; the refreshed diff is shown)
+4. applies the choice (`replace` bumps `version`), marks the conflict `kept` / `replaced`
+5. auto-closes (`superseded`) any other pending conflict for that record whose incoming data now equals the stored data, since it is no longer a conflict
+
+then broadcasts, so every tab removes the card and refreshes the table.
+
+**Simultaneous uploads.** Upload processing runs in one transaction under a Postgres advisory lock, so two overlapping uploads are serialised, not interleaved:
+- Both change existing record X → two separate pending conflicts for X (one per upload, each labelled with its file name). Resolving one with "Use incoming" bumps X's version; the other diff then shows the new current value, and is auto-closed if it carried the same data.
+- Both contain a *new* id X → the first inserts it; the second sees it and, if its data differs, raises a conflict instead of failing or overwriting.
+- The same file uploaded twice → the second upload doesn't create duplicate pending conflicts (`alreadyPending` in the summary).
+
+The global lock is a deliberate simplification: correct and simple at this data size (500 rows commit in a few ms). Per-id locking would be the next step if uploads became large and frequent.
+
+**Editing.** Inline edits use the same optimistic `version` check. A stale save gets 409 and the UI warns as soon as another tab changes the row being edited.
+
+## Project layout
+
+```
+backend/
+  src/csv.ts       CSV parsing, validation, classification (pure, unit tested)
+  src/app.ts       REST API + WebSocket broadcast
+  src/db.ts        schema
+  src/index.ts     entry point (waits for the DB, then serves API + built frontend)
+  test/            csv.test.ts (unit), api.test.ts (integration against Postgres)
+frontend/src/
+  App.tsx          layout, live events, toasts
+  Upload.tsx       upload + progress + summary
+  Records.tsx      search, pagination, inline edit
+  Conflicts.tsx    real-time diff UI (+ Conflicts.test.tsx)
+  api.ts, useLive.ts
+Dockerfile          multi-stage: build frontend, build backend, slim runtime
+docker-compose.yml  db + app (+ "test" profile)
+```
+
+## API
+
+| Method | Path | |
+|---|---|---|
+| POST | `/api/upload` | multipart field `file` → upload summary |
+| GET | `/api/records?page=&pageSize=&q=` | `{ items, total, page, pageSize }` |
+| PUT | `/api/records/:id` | `{ postId, name, email, body, version }` → 409 if stale |
+| GET | `/api/conflicts` | pending conflicts with `current`, `incoming`, `changed` |
+| POST | `/api/conflicts/:id/resolve` | `{ choice: "keep" \| "replace", version }` |
+| WS | `/ws` | server → client events |
